@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI予報 降水量・高度断面図</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#d5d5d5;--panel:#f4f5f7}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8e8e8;--mut:#9aa0a6;--line:#363a40;--panel:#20242a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:16px;margin:0}
+select,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px 10px}
+button{cursor:pointer}
+.ft{display:flex;align-items:center;gap:8px;flex:1 1 360px}
+.ft input{flex:1;min-width:120px}
+#ftlabel{white-space:nowrap;font-variant-numeric:tabular-nums}
+main{display:flex;flex-wrap:wrap;gap:12px;padding:12px 14px;align-items:flex-start}
+#mapwrap{flex:0 0 auto;max-width:100%}
+#secwrap{flex:1 1 560px;min-width:0}
+canvas{display:block;border:1px solid var(--line);border-radius:6px;max-width:100%}
+#map{touch-action:none;cursor:crosshair}
+#status{margin:0 14px 14px;color:var(--mut);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>AI予報 降水量・高度断面図</h1>
+  <label>モデル <select id="model"></select></label>
+  <div class="ft">
+    <button id="prev" aria-label="前">◀</button>
+    <input type="range" id="ft" min="0" max="24" value="0" step="1">
+    <button id="next" aria-label="次">▶</button>
+    <span id="ftlabel"></span>
+  </div>
+</header>
+<main>
+  <div id="mapwrap"><canvas id="map"></canvas></div>
+  <div id="secwrap"><canvas id="sec"></canvas></div>
+</main>
+<p id="status">読み込み中…</p>
+
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script>
+(() => {
+"use strict";
+const $ = id => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+
+// データ置き場 (xsec-data ブランチ)。GitHub Pages 上では自動判定。?data=URL/ で上書き可
+function dataBase() {
+  if (qs.get("data")) return qs.get("data");
+  const h = location.hostname;
+  if (h.endsWith(".github.io")) {
+    const repo = location.pathname.split("/")[1];
+    return `https://raw.githubusercontent.com/${h.split(".")[0]}/${repo}/xsec-data/`;
+  }
+  return "./data/";
+}
+const BASE = dataBase();
+
+const HMAX = 3000, DZ = 50, NZ = HMAX / DZ + 1, NS = 160;   // 断面: 高さ0-3km, 水平160点
+let meta, G, NY, NX, N, L, terr = null;
+let modelKey = null, buf = null, blockBytes = 0, steps = [], fi = 0;
+let cache = {key: "", S: null};
+let p0 = [133, 36], p1 = [145, 36];          // [lon, lat]
+let land = null, drag = null, raf = 0;
+const mapC = $("map"), secC = $("sec");
+let mapCtx, secCtx, MW, MH, SW, SH, mapBase = null;
+
+// ---------------------------------------------------------------- 読み込み
+async function gunzip(res) {
+  const ds = res.body.pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(ds).arrayBuffer();
+}
+
+async function loadModel(key) {
+  $("status").textContent = "データ読み込み中…";
+  const m = meta.models[key];
+  const res = await fetch(BASE + m.file + "?_=" + m.init);
+  if (!res.ok) throw new Error("fetch " + m.file + " " + res.status);
+  buf = await gunzip(res);
+  blockBytes = m.block_bytes;
+  steps = m.steps;
+  modelKey = key;
+  fi = 0;
+  cache = {key: "", S: null};
+  $("ft").max = steps.length - 1;
+  $("ft").value = 0;
+  $("status").textContent = `${m.label} 初期時刻 ${m.init} / データ生成 ${meta.generated}`;
+}
+
+// ---------------------------------------------------------------- ステップデータ
+function getStep() {
+  const key = modelKey + ":" + fi;
+  if (cache.key === key) return cache.S;
+  let o = fi * blockBytes;
+  const T = new Int16Array(buf, o, N * L); o += 2 * N * L;
+  const Z = new Int16Array(buf, o, N * L); o += 2 * N * L;
+  const T2 = new Int16Array(buf, o, N); o += 2 * N;
+  const PR = new Uint16Array(buf, o, N); o += 2 * N;
+  const RH = new Uint8Array(buf, o, N * L); o += N * L;
+  const RH2 = new Uint8Array(buf, o, N);
+  const f32 = (a, bad, k) => { const r = new Float32Array(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] === bad ? NaN : a[i] * k; return r; };
+  const S = {
+    T: f32(T, -32768, 0.01), Z: f32(Z, -32768, 1), T2: f32(T2, -32768, 0.01),
+    PR: f32(PR, 65535, 0.1), RH: f32(RH, 255, 1), RH2: f32(RH2, 255, 1)
+  };
+  cache = {key, S};
+  return S;
+}
+
+function bil(a, off, fy, fx) {
+  if (!(fy >= 0 && fx >= 0 && fy <= NY - 1 && fx <= NX - 1)) return NaN;
+  const y0 = Math.min(Math.floor(fy), NY - 2), x0 = Math.min(Math.floor(fx), NX - 2);
+  const wy = fy - y0, wx = fx - x0, i = off + y0 * NX + x0;
+  return (a[i] * (1 - wx) + a[i + 1] * wx) * (1 - wy) + (a[i + NX] * (1 - wx) + a[i + NX + 1] * wx) * wy;
+}
+
+function hav(la1, lo1, la2, lo2) {
+  const r = Math.PI / 180, dla = (la2 - la1) * r, dlo = (lo2 - lo1) * r;
+  const a = Math.sin(dla / 2) ** 2 + Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin(dlo / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(a));
+}
+
+// ---------------------------------------------------------------- 断面計算
+function computeSection() {
+  const S = getStep();
+  const Tg = new Float32Array(NZ * NS).fill(NaN), Rg = new Float32Array(NZ * NS).fill(NaN);
+  const zs = new Float32Array(NS), xs = new Float32Array(NS);
+  let prev = null, dist = 0;
+  for (let j = 0; j < NS; j++) {
+    const t = j / (NS - 1), lon = p0[0] + (p1[0] - p0[0]) * t, lat = p0[1] + (p1[1] - p0[1]) * t;
+    if (prev) dist += hav(prev[1], prev[0], lat, lon);
+    prev = [lon, lat]; xs[j] = dist;
+    const fy = (G.lat_top - lat) / G.d, fx = (lon - G.lon_w) / G.d;
+    const z0 = terr ? bil(terr, 0, fy, fx) : 0;
+    zs[j] = isFinite(z0) ? z0 : 0;
+    const h = [zs[j]], tt = [bil(S.T2, 0, fy, fx)], rr = [bil(S.RH2, 0, fy, fx)];
+    for (let k = 0; k < L; k++) {                       // 1000→600hPa = 高度は昇順
+      const z = bil(S.Z, k * N, fy, fx), T = bil(S.T, k * N, fy, fx), R = bil(S.RH, k * N, fy, fx);
+      if (isFinite(z) && isFinite(T) && isFinite(R) && z > zs[j] + 10 && z > h[h.length - 1]) { h.push(z); tt.push(T); rr.push(R); }
+    }
+    if (!isFinite(rr[0])) rr[0] = rr.length > 1 ? rr[1] : NaN;    // 2m湿度が無い場合は最下層の値
+    if (!isFinite(tt[0]) && tt.length > 1) tt[0] = tt[1];
+    if (!isFinite(tt[0]) || !isFinite(rr[0])) continue;
+    for (let iz = 0; iz < NZ; iz++) {
+      let z = iz * DZ;
+      if (z < zs[j]) { if (z > zs[j] - DZ) z = zs[j]; else continue; }   // 地形直下は1格子分だけ延長
+      if (z > h[h.length - 1]) continue;
+      let m = 0; while (m < h.length - 2 && z > h[m + 1]) m++;
+      const w = h.length === 1 ? 0 : (z - h[m]) / (h[m + 1] - h[m]);
+      Tg[iz * NS + j] = tt[m] + (tt[m + 1] - tt[m]) * w;
+      Rg[iz * NS + j] = rr[m] + (rr[m + 1] - rr[m]) * w;
+    }
+  }
+  return {T: Tg, R: Rg, zs, xs, dist};
+}
+
+// ---------------------------------------------------------------- 描画: 断面
+const LUT = (() => {   // 相対湿度 0(青) - 50(白) - 100(赤)
+  const r = new Uint8Array(101), g = new Uint8Array(101), b = new Uint8Array(101);
+  for (let v = 0; v <= 100; v++) { const t = v / 100;
+    if (t < .5) { const u = t * 2; r[v] = 255 * u; g[v] = 255 * u; b[v] = 255; }
+    else { const u = (1 - t) * 2; r[v] = 255; g[v] = 255 * u; b[v] = 255 * u; } }
+  return {r, g, b};
+})();
+
+function contourSegs(g, nx, ny, th) {
+  const segs = [];
+  for (let y = 0; y < ny - 1; y++) for (let x = 0; x < nx - 1; x++) {
+    const a = g[y * nx + x], b = g[y * nx + x + 1], c = g[(y + 1) * nx + x + 1], d = g[(y + 1) * nx + x];
+    if (!(isFinite(a) && isFinite(b) && isFinite(c) && isFinite(d))) continue;
+    const idx = (a >= th ? 1 : 0) | (b >= th ? 2 : 0) | (c >= th ? 4 : 0) | (d >= th ? 8 : 0);
+    if (idx === 0 || idx === 15) continue;
+    const t = (p, q) => (th - p) / (q - p);
+    const T = [x + t(a, b), y], R = [x + 1, y + t(b, c)], B = [x + t(d, c), y + 1], Lf = [x, y + t(a, d)];
+    const push = (u, v) => segs.push([u[0], u[1], v[0], v[1]]);
+    const hi = (a + b + c + d) / 4 >= th;
+    switch (idx) {
+      case 1: case 14: push(Lf, T); break;
+      case 2: case 13: push(T, R); break;
+      case 3: case 12: push(Lf, R); break;
+      case 4: case 11: push(R, B); break;
+      case 6: case 9: push(T, B); break;
+      case 7: case 8: push(Lf, B); break;
+      case 5: if (hi) { push(T, R); push(Lf, B); } else { push(Lf, T); push(R, B); } break;
+      case 10: if (hi) { push(Lf, T); push(R, B); } else { push(T, R); push(Lf, B); } break;
+    }
+  }
+  return segs;
+}
+
+function drawSection() {
+  if (!buf) return;
+  const sec = computeSection(), ctx = secCtx, W = SW, H = SH;
+  const css = getComputedStyle(document.documentElement), fg = css.getPropertyValue("--fg").trim() || "#111";
+  const ml = 54, mr = 16, mt = 34, mb = 40, pw = W - ml - mr, ph = H - mt - mb, r = devicePixelRatio || 1;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#e4e4e4"; ctx.fillRect(ml, mt, pw, ph);
+
+  // 塗り: 相対湿度 (画素ごとに双一次補間)
+  const iw = Math.round(pw * r), ih = Math.round(ph * r), img = ctx.createImageData(iw, ih), d = img.data, R = sec.R;
+  for (let py = 0; py < ih; py++) {
+    const gz = (1 - (py + .5) / ih) * (NZ - 1), z0 = Math.min(Math.floor(gz), NZ - 2), wz = gz - z0;
+    for (let px = 0; px < iw; px++) {
+      const gx = (px + .5) / iw * (NS - 1), x0 = Math.min(Math.floor(gx), NS - 2), wx = gx - x0, i = z0 * NS + x0;
+      const v = (R[i] * (1 - wx) + R[i + 1] * wx) * (1 - wz) + (R[i + NS] * (1 - wx) + R[i + NS + 1] * wx) * wz;
+      if (v !== v) continue;
+      const k = Math.round(Math.min(100, Math.max(0, v))), o = (py * iw + px) * 4;
+      d[o] = LUT.r[k]; d[o + 1] = LUT.g[k]; d[o + 2] = LUT.b[k]; d[o + 3] = 255;
+    }
+  }
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.putImageData(img, Math.round(ml * r), Math.round(mt * r)); ctx.restore();
+
+  const X = gx => ml + gx / (NS - 1) * pw, Y = gz => mt + ph - gz / (NZ - 1) * ph, yz = z => mt + ph - z / HMAX * ph;
+
+  // 地形
+  ctx.fillStyle = "#2f8f3d"; ctx.beginPath(); ctx.moveTo(ml, mt + ph);
+  for (let j = 0; j < NS; j++) ctx.lineTo(X(j), yz(sec.zs[j]));
+  ctx.lineTo(ml + pw, mt + ph); ctx.closePath(); ctx.fill();
+
+  // 等値線: 気温 (3℃毎)
+  ctx.save(); ctx.beginPath(); ctx.rect(ml, mt, pw, ph); ctx.clip();
+  ctx.font = "12px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  const labels = [];
+  let tmin = Infinity, tmax = -Infinity;
+  for (const v of sec.T) if (v === v) { if (v < tmin) tmin = v; if (v > tmax) tmax = v; }
+  for (let th = Math.ceil(tmin / 3) * 3; th <= tmax; th += 3) {
+    const segs = contourSegs(sec.T, NS, NZ, th);
+    ctx.strokeStyle = "#000"; ctx.lineWidth = th === 0 ? 2.4 : 0.9; ctx.beginPath();
+    const placed = [];
+    for (const s of segs) {
+      ctx.moveTo(X(s[0]), Y(s[1])); ctx.lineTo(X(s[2]), Y(s[3]));
+      const mx = X((s[0] + s[2]) / 2), my = Y((s[1] + s[3]) / 2);
+      if (placed.length < 6 && mx > ml + 18 && mx < ml + pw - 18 && my > mt + 8 && my < mt + ph - 8 &&
+          placed.every(q => Math.abs(q - mx) > 170)) { placed.push(mx); labels.push([th, mx, my]); }
+    }
+    ctx.stroke();
+  }
+  ctx.lineWidth = 3; ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.fillStyle = "#000";
+  for (const [th, x, y] of labels) { ctx.strokeText(th, x, y); ctx.fillText(th, x, y); }
+  ctx.restore();
+
+  // 軸
+  ctx.strokeStyle = fg; ctx.fillStyle = fg; ctx.lineWidth = 1; ctx.strokeRect(ml, mt, pw, ph);
+  ctx.font = "12px system-ui,sans-serif"; ctx.textBaseline = "middle"; ctx.textAlign = "right";
+  for (let z = 0; z <= HMAX; z += 500) { const y = yz(z); ctx.beginPath(); ctx.moveTo(ml - 4, y); ctx.lineTo(ml, y); ctx.stroke(); ctx.fillText((z / 1000).toFixed(1) + "km", ml - 7, y); }
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  const stepKm = sec.dist > 2000 ? 500 : sec.dist > 800 ? 200 : 100;
+  for (let k = 0; k <= sec.dist; k += stepKm) { const x = ml + k / sec.dist * pw; ctx.beginPath(); ctx.moveTo(x, mt + ph); ctx.lineTo(x, mt + ph + 4); ctx.stroke(); ctx.fillText(k, x, mt + ph + 6); }
+  ctx.fillText("距離 (km)", ml + pw / 2, mt + ph + 22);
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic"; ctx.fillText("○ 始点", ml, mt - 8);
+  ctx.textAlign = "right"; ctx.fillText("終点 ▲", ml + pw, mt - 8);
+  ctx.textAlign = "center"; ctx.fillText("塗り: 相対湿度(%)  等値線: 気温(℃)", ml + pw / 2, mt - 8);
+  // 凡例
+  const lx = ml + pw - 130, ly = mt + 8;
+  for (let i = 0; i < 100; i++) { ctx.fillStyle = `rgb(${LUT.r[i]},${LUT.g[i]},${LUT.b[i]})`; ctx.fillRect(lx + i * 1.2, ly, 1.3, 9); }
+  ctx.fillStyle = "#000"; ctx.textAlign = "left"; ctx.textBaseline = "top"; ctx.font = "10px system-ui";
+  ctx.fillText("0", lx, ly + 11); ctx.textAlign = "right"; ctx.fillText("100", lx + 120, ly + 11);
+}
+
+// ---------------------------------------------------------------- 描画: 平面図
+const PCOL = [[0.5, "#bfe3f5"], [1, "#86c5ee"], [2, "#4a98e0"], [5, "#2b5fc8"], [10, "#1fa84a"], [20, "#f0d21c"], [30, "#f08a1c"], [50, "#d42020"]];
+const px = lon => (lon - G.lon_w) / (G.lon_e - G.lon_w) * MW, py = lat => (G.lat_top - lat) / (G.lat_top - G.lat_bot) * MH;
+
+function drawMapBase() {
+  if (!buf) return;
+  const S = getStep();
+  if (!mapBase) mapBase = document.createElement("canvas");
+  const r = devicePixelRatio || 1; mapBase.width = MW * r; mapBase.height = MH * r;
+  const c = mapBase.getContext("2d"); c.setTransform(r, 0, 0, r, 0, 0);
+  c.fillStyle = "#dce8f3"; c.fillRect(0, 0, MW, MH);
+  const path = new Path2D();
+  if (land) {
+    const ring = rg => { rg.forEach((p, i) => i ? path.lineTo(px(p[0]), py(p[1])) : path.moveTo(px(p[0]), py(p[1]))); path.closePath(); };
+    for (const g of land) {
+      const polys = g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : [];
+      for (const poly of polys) {
+        if (!poly[0].some(p => p[0] > G.lon_w - 2 && p[0] < G.lon_e + 2 && p[1] > G.lat_bot - 2 && p[1] < G.lat_top + 2)) continue;
+        poly.forEach(ring);
+      }
+    }
+    c.fillStyle = "#f3f0e6"; c.fill(path, "evenodd");
+  }
+  const cw = MW / (NX - 1), ch = MH / (NY - 1);
+  c.globalAlpha = .88;
+  for (let y = 0; y < NY; y++) for (let x = 0; x < NX; x++) {
+    const v = S.PR[y * NX + x]; if (!(v >= 0.5)) continue;
+    let col = PCOL[0][1]; for (const [th, cc] of PCOL) if (v >= th) col = cc;
+    c.fillStyle = col; c.fillRect((x - .5) * cw, (y - .5) * ch, cw + .5, ch + .5);
+  }
+  c.globalAlpha = 1;
+  if (land) { c.strokeStyle = "#444"; c.lineWidth = .7; c.stroke(path); }
+  c.strokeStyle = "rgba(0,0,0,.18)"; c.lineWidth = 1; c.fillStyle = "#444"; c.font = "10px system-ui";
+  for (let lo = Math.ceil(G.lon_w / 5) * 5; lo <= G.lon_e; lo += 5) { c.beginPath(); c.moveTo(px(lo), 0); c.lineTo(px(lo), MH); c.stroke(); c.fillText(lo + "E", px(lo) + 2, MH - 3); }
+  for (let la = Math.ceil(G.lat_bot / 5) * 5; la <= G.lat_top; la += 5) { c.beginPath(); c.moveTo(0, py(la)); c.lineTo(MW, py(la)); c.stroke(); c.fillText(la + "N", 2, py(la) - 2); }
+  // 凡例
+  c.font = "10px system-ui"; c.textBaseline = "top";
+  PCOL.forEach(([th, cc], i) => { c.fillStyle = cc; c.fillRect(6 + i * 34, 6, 32, 9); c.fillStyle = "#222"; c.fillText(th, 8 + i * 34, 17); });
+  c.fillStyle = "#222"; c.fillText("6時間降水量 (mm)", 6, 30);
+  drawMap();
+}
+
+function drawMap() {
+  const c = mapCtx; c.clearRect(0, 0, MW, MH);
+  if (mapBase) c.drawImage(mapBase, 0, 0, MW, MH);
+  const a = [px(p0[0]), py(p0[1])], b = [px(p1[0]), py(p1[1])];
+  c.strokeStyle = "darkorange"; c.fillStyle = "darkorange"; c.lineWidth = 3;
+  c.beginPath(); c.moveTo(...a); c.lineTo(...b); c.stroke();
+  c.beginPath(); c.arc(a[0], a[1], 7, 0, 7); c.fill();
+  const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+  c.save(); c.translate(...b); c.rotate(ang); c.beginPath(); c.moveTo(12, 0); c.lineTo(-8, 8); c.lineTo(-8, -8); c.closePath(); c.fill(); c.restore();
+}
+
+// ---------------------------------------------------------------- 操作
+function pos(e) { const r = mapC.getBoundingClientRect(); return [(e.clientX - r.left) * MW / r.width, (e.clientY - r.top) * MH / r.height]; }
+function segDist(p, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2));
+  return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
+}
+function toLL(p) { return [G.lon_w + p[0] / MW * (G.lon_e - G.lon_w), G.lat_top - p[1] / MH * (G.lat_top - G.lat_bot)]; }
+const clampLL = ll => [Math.min(G.lon_e - .3, Math.max(G.lon_w + .3, ll[0])), Math.min(G.lat_top - .3, Math.max(G.lat_bot + .3, ll[1]))];
+
+mapC.addEventListener("pointerdown", e => {
+  const p = pos(e), a = [px(p0[0]), py(p0[1])], b = [px(p1[0]), py(p1[1])];
+  if (Math.hypot(p[0] - a[0], p[1] - a[1]) < 24) drag = {k: 0};
+  else if (Math.hypot(p[0] - b[0], p[1] - b[1]) < 24) drag = {k: 1};
+  else if (segDist(p, a, b) < 12) drag = {k: 2, s: toLL(p), a: [...p0], b: [...p1]};
+  if (drag) mapC.setPointerCapture(e.pointerId);
+});
+mapC.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const ll = toLL(pos(e));
+  if (drag.k === 0) p0 = clampLL(ll);
+  else if (drag.k === 1) p1 = clampLL(ll);
+  else { const dx = ll[0] - drag.s[0], dy = ll[1] - drag.s[1];
+    p0 = clampLL([drag.a[0] + dx, drag.a[1] + dy]); p1 = clampLL([drag.b[0] + dx, drag.b[1] + dy]); }
+  schedule();
+});
+const endDrag = () => { drag = null; };
+mapC.addEventListener("pointerup", endDrag); mapC.addEventListener("pointercancel", endDrag);
+
+function schedule() { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; drawMap(); drawSection(); }); }
+
+function fmtJST(init, h) {
+  const t = new Date(new Date(init).getTime() + h * 3600e3);
+  return t.toLocaleString("ja-JP", {timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false});
+}
+function updateLabel() {
+  const m = meta.models[modelKey], h = steps[fi];
+  $("ftlabel").textContent = `FT=${h}h  対象 ${fmtJST(m.init, h)} JST  (初期 ${m.init.slice(5, 13).replace("T", " ")}Z)`;
+}
+function setFT(i) {
+  fi = Math.max(0, Math.min(steps.length - 1, i)); $("ft").value = fi;
+  updateLabel(); drawMapBase(); drawSection();
+}
+$("ft").addEventListener("input", e => setFT(+e.target.value));
+$("prev").onclick = () => setFT(fi - 1);
+$("next").onclick = () => setFT(fi + 1);
+addEventListener("keydown", e => { if (e.key === "ArrowLeft") setFT(fi - 1); if (e.key === "ArrowRight") setFT(fi + 1); });
+
+function layout() {
+  const avail = document.documentElement.clientWidth - 28;
+  MW = Math.min(500, avail); MH = Math.round(MW * 0.95);
+  SW = Math.max(320, Math.min(avail - (avail > 1100 ? MW + 12 : 0), 900)); SH = Math.round(Math.min(480, SW * 0.5));
+  const r = devicePixelRatio || 1;
+  for (const [c, w, h] of [[mapC, MW, MH], [secC, SW, SH]]) { c.width = w * r; c.height = h * r; c.style.width = w + "px"; c.style.height = h + "px"; }
+  mapCtx = mapC.getContext("2d"); secCtx = secC.getContext("2d");
+  mapCtx.setTransform(r, 0, 0, r, 0, 0); secCtx.setTransform(r, 0, 0, r, 0, 0);
+}
+addEventListener("resize", () => { if (!G) return; layout(); drawMapBase(); drawSection(); });
+
+// ---------------------------------------------------------------- 起動
+async function main() {
+  try {
+    meta = await (await fetch(BASE + "meta.json?_=" + Date.now())).json();
+    G = meta.grid; NY = G.ny; NX = G.nx; N = NY * NX; L = G.levels.length;
+    const tr = await fetch("./data/terrain.bin");
+    if (tr.ok) { const t = new Int16Array(await tr.arrayBuffer()); terr = Float32Array.from(t); }
+    else $("status").textContent = "terrain.bin が見つかりません(地形なしで描画します)";
+    const sel = $("model");
+    for (const [k, m] of Object.entries(meta.models)) sel.add(new Option(m.label, k));
+    sel.onchange = async () => { await loadModel(sel.value); layout(); setFT(0); };
+    layout();
+    await loadModel(sel.value);
+    setFT(0);
+    fetch("https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/land-50m.json").then(r => r.json()).then(t => {
+      const f = topojson.feature(t, t.objects.land);
+      land = (f.type === "FeatureCollection" ? f.features.map(x => x.geometry) : [f.geometry]);
+      drawMapBase();
+    }).catch(() => {});
+  } catch (e) {
+    $("status").textContent = "読み込み失敗: " + e.message + " (データは Actions の初回実行後に生成されます)";
+    console.error(e);
+  }
+}
+main();
+})();
+</script>
+</body>
+</html>
