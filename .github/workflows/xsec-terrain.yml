@@ -1,0 +1,35 @@
+name: xsec-terrain
+
+# 地形データ(ERA5)を1回だけ作ってコミットする手動ワークフロー
+# 事前に Settings > Secrets and variables > Actions に
+#   CDSAPI_URL = https://cds.climate.copernicus.eu/api
+#   CDSAPI_KEY = <CDSのPersonal Access Token>
+# を登録しておくこと。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  terrain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cdsapi xarray netcdf4 numpy scipy
+      - name: Build terrain
+        env:
+          CDSAPI_URL: ${{ secrets.CDSAPI_URL }}
+          CDSAPI_KEY: ${{ secrets.CDSAPI_KEY }}
+        run: python scripts/build_terrain.py
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/xsec/data/terrain.bin
+          git commit -m "add ERA5 terrain for xsec" || echo "no change"
+          git push
