@@ -227,14 +227,15 @@ function drawSection() {
   const labels = [];
   let tmin = Infinity, tmax = -Infinity;
   for (const v of sec.T) if (v === v) { if (v < tmin) tmin = v; if (v > tmax) tmax = v; }
-  for (let th = Math.ceil(tmin / 3) * 3; th <= tmax; th += 3) {
+  for (let th = Math.ceil(tmin); th <= tmax; th += 1) {      // 1℃間隔
     const segs = contourSegs(sec.T, NS, NZ, th);
-    ctx.strokeStyle = "#000"; ctx.lineWidth = th === 0 ? 2.4 : 0.9; ctx.beginPath();
+    const lab = th % 3 === 0;                                  // ラベルは3の倍数のみ
+    ctx.strokeStyle = "#000"; ctx.lineWidth = th === 0 ? 2.4 : lab ? 1.0 : 0.55; ctx.beginPath();
     const placed = [];
     for (const s of segs) {
       ctx.moveTo(X(s[0]), Y(s[1])); ctx.lineTo(X(s[2]), Y(s[3]));
       const mx = X((s[0] + s[2]) / 2), my = Y((s[1] + s[3]) / 2);
-      if (placed.length < 6 && mx > ml + 18 && mx < ml + pw - 18 && my > mt + 8 && my < mt + ph - 8 &&
+      if (lab && placed.length < 6 && mx > ml + 18 && mx < ml + pw - 18 && my > mt + 8 && my < mt + ph - 8 &&
           placed.every(q => Math.abs(q - mx) > 170)) { placed.push(mx); labels.push([th, mx, my]); }
     }
     ctx.stroke();
