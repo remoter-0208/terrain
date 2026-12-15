@@ -1,0 +1,58 @@
+name: xsec-data
+
+on:
+  schedule:
+    # AIFS/AIGFS は 00/06/12/18Z 初期値。公開遅延を見込み +2.7h 後に起動(最新を自動判定)
+    - cron: "40 2,8,14,20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xsec-data
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # 前回のデータ(データ専用ブランチ)を取り込む。初回は存在しないので失敗してよい
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: xsec-data
+          path: out
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libeccodes-dev
+          pip install numpy requests eccodes ecmwf-opendata
+
+      - name: Build
+        id: build
+        run: |
+          mkdir -p out
+          OUT_DIR=out python scripts/build_xsec.py
+
+      # データはコミット履歴を溜めないよう、孤立ブランチを毎回 force push する
+      - name: Publish data branch
+        if: steps.build.outputs.changed == 'true'
+        working-directory: out
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf .git
+          git init -q -b xsec-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "xsec data $(date -u +%FT%TZ)"
+          git push -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" xsec-data
